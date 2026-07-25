@@ -1,0 +1,11 @@
+{
+  "name": "plain-backend",
+  "version": "1.0.0",
+  "description": "Minimal Node backend for the plain CMS (sales-analytics; contact/feedback next).",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "better-sqlite3": "^11.8.1" }
+}

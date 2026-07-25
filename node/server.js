@@ -1,0 +1,88 @@
+// plain-backend (Node) — a minimal backend for the plain CMS.
+// Vanilla node:http + better-sqlite3, no framework. Implements the sales-analytics
+// contract: POST /events (view/click beacons) and GET /reports (aggregated counts).
+// Schema changes are plain SQL files in migrations/, run once each on startup.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
+
+const DB_PATH = process.env.DATABASE_PATH || 'plain-backend.db';
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''; // set to require Bearer auth on /reports
+const PORT = Number(process.env.PORT) || 5610;
+
+const db = new Database(DB_PATH);
+db.pragma('journal_mode = WAL');
+migrate(db);
+
+const server = http.createServer(async (req, res) => {
+  // Beacons are cross-origin and carry no cookies/credentials — allow any origin.
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') return end(res, 204);
+
+  const url = new URL(req.url, 'http://localhost');
+  const route = `${req.method} ${url.pathname}`;
+
+  if (route === 'GET /health') return json(res, 200, { status: 'ok' });
+
+  // POST /events — one view/click beacon. Public. Parses the raw body as JSON, so
+  // application/json and text/plain (navigator.sendBeacon) both work.
+  if (route === 'POST /events') {
+    let e;
+    try { e = JSON.parse(await readBody(req)); } catch { return end(res, 400); }
+    const type = (e?.type || '').trim();
+    if (type !== 'view' && type !== 'click') return end(res, 400);
+    if (!e.page || typeof e.page !== 'string') return end(res, 400);
+    db.prepare('INSERT INTO events (type, page, cta, referrer, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      type,
+      trunc(e.page, 512),
+      type === 'click' ? trunc(e.cta, 128) : null,
+      type === 'view' ? trunc(e.ref, 512) : null,
+      new Date().toISOString());
+    return end(res, 204);
+  }
+
+  // GET /reports — aggregated counts per page + per CTA over ?days (default 30).
+  // Bearer-gated when ADMIN_TOKEN is set; open otherwise.
+  if (route === 'GET /reports') {
+    if (ADMIN_TOKEN && req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) return end(res, 401);
+    const days = Math.min(365, Math.max(1, Number(url.searchParams.get('days')) || 30));
+    const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    const rows = db.prepare(
+      "SELECT page, SUM(type = 'view') AS views, SUM(type = 'click') AS clicks FROM events WHERE created_at >= ? GROUP BY page").all(cutoff);
+    const ctaRows = db.prepare(
+      "SELECT page, cta, COUNT(*) AS clicks FROM events WHERE type = 'click' AND cta IS NOT NULL AND created_at >= ? GROUP BY page, cta").all(cutoff);
+    const byPage = new Map(rows.map((r) => [r.page, { page: r.page, views: r.views || 0, clicks: r.clicks || 0, ctas: [] }]));
+    for (const c of ctaRows) byPage.get(c.page)?.ctas.push({ cta: c.cta, clicks: c.clicks });
+    const pages = [...byPage.values()].sort((a, b) => b.views - a.views);
+    for (const p of pages) p.ctas.sort((a, b) => b.clicks - a.clicks);
+    return json(res, 200, { range: `${days}d`, pages });
+  }
+
+  end(res, 404);
+});
+
+server.listen(PORT, () => console.log(`plain-backend (node) listening on :${PORT}, db ${DB_PATH}`));
+
+// --- helpers ---------------------------------------------------------------
+
+/** Run each migrations/*.sql once, tracked in schema_versions (like DbUp). */
+function migrate(database) {
+  database.exec('CREATE TABLE IF NOT EXISTS schema_versions (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'migrations');
+  const done = new Set(database.prepare('SELECT name FROM schema_versions').all().map((r) => r.name));
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
+    if (done.has(file)) continue;
+    database.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
+    database.prepare('INSERT INTO schema_versions (name, applied_at) VALUES (?, ?)').run(file, new Date().toISOString());
+    console.log(`migrated: ${file}`);
+  }
+}
+
+const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => resolve(b)); });
+const end = (res, code) => { res.statusCode = code; res.end(); };
+const json = (res, code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(obj)); };
+const trunc = (s, max) => (typeof s === 'string' ? (s.length <= max ? s : s.slice(0, max)) : null);
