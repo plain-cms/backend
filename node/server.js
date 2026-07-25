@@ -62,6 +62,21 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { range: `${days}d`, pages });
   }
 
+  // POST /contact — a contact-form submission (name/email/message as form data,
+  // urlencoded or multipart). JSON for the inline fetch path, a page for no-JS.
+  if (route === 'POST /contact') {
+    const f = parseForm(req.headers['content-type'] || '', await readBody(req));
+    const email = (f.email || '').trim();
+    const message = (f.message || '').trim();
+    if (!email || !message) return end(res, 400);
+    db.prepare('INSERT INTO contacts (name, email, message, created_at) VALUES (?, ?, ?, ?)').run(
+      trunc(f.name, 200), trunc(email, 320), trunc(message, 5000), new Date().toISOString());
+    if ((req.headers.accept || '').includes('application/json')) return json(res, 200, { ok: true });
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/html');
+    return res.end(THANKS_HTML);
+  }
+
   end(res, 404);
 });
 
@@ -86,3 +101,20 @@ const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', 
 const end = (res, code) => { res.statusCode = code; res.end(); };
 const json = (res, code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(obj)); };
 const trunc = (s, max) => (typeof s === 'string' ? (s.length <= max ? s : s.slice(0, max)) : null);
+
+const THANKS_HTML = '<!doctype html><meta charset="utf-8"><title>Thanks</title><p>Thanks — your message was received.</p>';
+
+/** Parse a request body into fields — JSON, urlencoded, or (simple text) multipart. */
+function parseForm(contentType, body) {
+  if (contentType.includes('application/json')) { try { return JSON.parse(body); } catch { return {}; } }
+  if (contentType.includes('application/x-www-form-urlencoded')) return Object.fromEntries(new URLSearchParams(body));
+  const boundary = contentType.match(/boundary=(.+)$/)?.[1];
+  if (!boundary) return {};
+  const fields = {};
+  for (const part of body.split(`--${boundary}`)) {
+    const name = part.match(/name="([^"]+)"/)?.[1];
+    const value = part.match(/\r\n\r\n([\s\S]*?)\r\n$/)?.[1];
+    if (name && value !== undefined) fields[name] = value;
+  }
+  return fields;
+}

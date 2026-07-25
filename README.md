@@ -37,11 +37,17 @@ default; set an admin token to require `Authorization: Bearer <token>`.
                "ctas": [ { "cta": "hero", "clicks": 96 }, { "cta": "footer", "clicks": 47 } ] } ] }
 ```
 
+**`POST /contact`** — a contact-form submission (the `contact-form` plugin). Accepts `name` / `email` /
+`message` as form data — `application/x-www-form-urlencoded` (no-JS form post) or `multipart/form-data`
+(the plugin's inline `fetch`). Returns a small thank-you page, or `{ "ok": true }` when the request
+sends `Accept: application/json`. Point the plugin's `endpoint` option straight at it:
+`"pluginOptions": { "contact-form": { "endpoint": "https://api.example.com/contact" } }`.
+
 **`GET /health`** — `{ "status": "ok" }`.
 
 ### Coming next
 
-`POST /contact` (contact-form) and feedback — same shape, same repo.
+Feedback — same shape, same repo.
 
 ## Connect it to your plain site
 

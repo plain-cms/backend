@@ -32,6 +32,7 @@ if (!upgrade.Successful)
 }
 
 var json = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+const string thanksHtml = "<!doctype html><meta charset=\"utf-8\"><title>Thanks</title><p>Thanks — your message was received.</p>";
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
@@ -93,6 +94,32 @@ app.MapGet("/reports", (HttpContext ctx, int? days) =>
         .OrderByDescending(p => p.Value.Views)
         .Select(p => new { page = p.Key, views = p.Value.Views, clicks = p.Value.Clicks, ctas = p.Value.Ctas.OrderByDescending(x => x.Clicks) });
     return Results.Ok(new { range = $"{window}d", pages = result });
+});
+
+// POST /contact — a contact-form submission (name/email/message as form data,
+// urlencoded or multipart). Answers JSON for the inline fetch path, a small page
+// for the no-JS form post.
+app.MapPost("/contact", async (HttpRequest req) =>
+{
+    if (!req.HasFormContentType) return Results.BadRequest();
+    var form = await req.ReadFormAsync();
+    var email = form["email"].ToString().Trim();
+    var message = form["message"].ToString().Trim();
+    if (email.Length == 0 || message.Length == 0) return Results.BadRequest();
+
+    using var db = new SqliteConnection(conn);
+    db.Open();
+    var cmd = db.CreateCommand();
+    cmd.CommandText = "INSERT INTO Contacts (Name, Email, Message, CreatedAt) VALUES ($n, $e, $m, $ts)";
+    cmd.Parameters.AddWithValue("$n", Trunc(form["name"].ToString(), 200) as object ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("$e", Trunc(email, 320));
+    cmd.Parameters.AddWithValue("$m", Trunc(message, 5000));
+    cmd.Parameters.AddWithValue("$ts", DateTime.UtcNow.ToString("o"));
+    cmd.ExecuteNonQuery();
+
+    return req.Headers.Accept.ToString().Contains("application/json")
+        ? Results.Ok(new { ok = true })
+        : Results.Content(thanksHtml, "text/html");
 });
 
 app.Run();
