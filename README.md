@@ -43,11 +43,13 @@ default; set an admin token to require `Authorization: Bearer <token>`.
 sends `Accept: application/json`. Point the plugin's `endpoint` option straight at it:
 `"pluginOptions": { "contact-form": { "endpoint": "https://api.example.com/contact" } }`.
 
+**`POST /feedback`** — one message from the **feedback widget** (a popup where visitors send a short
+note). JSON `{ message, email?, page? }`; returns `204`. Public.
+
+**`GET /feedback`** — recent messages for the owner (newest first, `?limit=N`). Open by default;
+bearer-gated when an admin token is set — same as `/reports`.
+
 **`GET /health`** — `{ "status": "ok" }`.
-
-### Coming next
-
-Feedback — same shape, same repo.
 
 ## Connect it to your plain site
 

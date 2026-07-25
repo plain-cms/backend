@@ -122,11 +122,54 @@ app.MapPost("/contact", async (HttpRequest req) =>
         : Results.Content(thanksHtml, "text/html");
 });
 
+// POST /feedback — one feedback message from the widget (JSON: message, email?, page?). Public.
+app.MapPost("/feedback", async (HttpContext ctx) =>
+{
+    using var reader = new StreamReader(ctx.Request.Body);
+    FeedbackDto? f;
+    try { f = JsonSerializer.Deserialize<FeedbackDto>(await reader.ReadToEndAsync(), json); }
+    catch { return Results.BadRequest(); }
+    var message = f?.Message?.Trim();
+    if (string.IsNullOrWhiteSpace(message)) return Results.BadRequest();
+
+    using var db = new SqliteConnection(conn);
+    db.Open();
+    var cmd = db.CreateCommand();
+    cmd.CommandText = "INSERT INTO Feedback (Message, Email, Page, CreatedAt) VALUES ($m, $e, $p, $ts)";
+    cmd.Parameters.AddWithValue("$m", Trunc(message, 5000));
+    cmd.Parameters.AddWithValue("$e", Trunc(f!.Email, 320) as object ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("$p", Trunc(f.Page, 512) as object ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("$ts", DateTime.UtcNow.ToString("o"));
+    cmd.ExecuteNonQuery();
+    return Results.NoContent();
+});
+
+// GET /feedback — recent messages for the owner. Bearer-gated when Admin:Token is set.
+app.MapGet("/feedback", (HttpContext ctx, int? limit) =>
+{
+    if (!string.IsNullOrEmpty(adminToken) &&
+        ctx.Request.Headers.Authorization.ToString() != $"Bearer {adminToken}")
+        return Results.Unauthorized();
+
+    var take = limit is > 0 and <= 500 ? limit.Value : 100;
+    using var db = new SqliteConnection(conn);
+    db.Open();
+    var cmd = db.CreateCommand();
+    cmd.CommandText = "SELECT Message, Email, Page, CreatedAt FROM Feedback ORDER BY Id DESC LIMIT $take";
+    cmd.Parameters.AddWithValue("$take", take);
+    var items = new List<object>();
+    using var r = cmd.ExecuteReader();
+    while (r.Read())
+        items.Add(new { message = r.GetString(0), email = r.IsDBNull(1) ? null : r.GetString(1), page = r.IsDBNull(2) ? null : r.GetString(2), createdAt = r.GetString(3) });
+    return Results.Ok(new { items });
+});
+
 app.Run();
 
 static string Trunc(string? s, int max) => string.IsNullOrEmpty(s) ? "" : s.Length <= max ? s : s[..max];
 static int ToInt(object v) => v is DBNull ? 0 : Convert.ToInt32(v);
 
 record EventDto(string? Type, string? Page, string? Cta, string? Ref);
+record FeedbackDto(string? Message, string? Email, string? Page);
 record CtaCount(string Cta, int Clicks);
 class PageAgg { public int Views; public int Clicks; public List<CtaCount> Ctas { get; } = new(); }

@@ -77,6 +77,25 @@ const server = http.createServer(async (req, res) => {
     return res.end(THANKS_HTML);
   }
 
+  // POST /feedback — one message from the widget (JSON: message, email?, page?). Public.
+  if (route === 'POST /feedback') {
+    let f;
+    try { f = JSON.parse(await readBody(req)); } catch { return end(res, 400); }
+    const message = (f?.message || '').trim();
+    if (!message) return end(res, 400);
+    db.prepare('INSERT INTO feedback (message, email, page, created_at) VALUES (?, ?, ?, ?)').run(
+      trunc(message, 5000), trunc(f.email, 320), trunc(f.page, 512), new Date().toISOString());
+    return end(res, 204);
+  }
+
+  // GET /feedback — recent messages for the owner. Bearer-gated when ADMIN_TOKEN is set.
+  if (route === 'GET /feedback') {
+    if (ADMIN_TOKEN && req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) return end(res, 401);
+    const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+    const items = db.prepare('SELECT message, email, page, created_at AS createdAt FROM feedback ORDER BY id DESC LIMIT ?').all(limit);
+    return json(res, 200, { items });
+  }
+
   end(res, 404);
 });
 
