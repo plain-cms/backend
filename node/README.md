@@ -8,11 +8,12 @@ Vanilla `node:http` + SQLite (`better-sqlite3`), no framework. Implements the
 ```sh
 npm install
 npm start                                    # :5610
-PORT=5610 DATABASE_PATH=./plain-backend.db ADMIN_TOKEN=secret npm start
+PORT=5610 DATABASE_PATH=./plain-backend.db ADMIN_REPO=owner/name npm start
 ```
 
 On startup it runs every `migrations/*.sql` once (tracked in a `schema_versions` table), so the SQLite
-file is created and up to date automatically. Config is env: `PORT`, `DATABASE_PATH`, `ADMIN_TOKEN`.
+file is created and up to date automatically. Config is env: `PORT`, `DATABASE_PATH`, `ADMIN_REPO`,
+`ADMIN_TOKEN` (see [Admin auth](../README.md#admin-auth)).
 
 ## Deploy (systemd + reverse proxy)
 
@@ -22,6 +23,7 @@ file is created and up to date automatically. Config is env: `PORT`, `DATABASE_P
 WorkingDirectory=/opt/plain-backend
 Environment=PORT=5610
 Environment=DATABASE_PATH=/opt/plain-backend/plain-backend.db
+Environment=ADMIN_REPO=owner/name   # GitHub-login auth (recommended); or ADMIN_TOKEN=<secret>
 ExecStart=/usr/bin/node server.js
 Restart=on-failure
 [Install]

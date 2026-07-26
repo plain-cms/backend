@@ -8,10 +8,11 @@ using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Config via appsettings.json or env (Database__Path, Admin__Token).
+// Config via appsettings.json or env (Database__Path, Admin__Repo, Admin__Token).
 var dbPath = builder.Configuration["Database:Path"] ?? "plain-backend.db";
 var conn = new SqliteConnectionStringBuilder { DataSource = dbPath }.ConnectionString;
 var adminToken = builder.Configuration["Admin:Token"] ?? "";
+var adminRepo = builder.Configuration["Admin:Repo"] ?? "";   // "owner/name": GitHub mode — caller needs push access
 
 // Beacons are cross-origin and carry no cookies/credentials — allow any origin.
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
@@ -33,6 +34,70 @@ if (!upgrade.Successful)
 
 var json = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 const string thanksHtml = "<!doctype html><meta charset=\"utf-8\"><title>Thanks</title><p>Thanks — your message was received.</p>";
+
+// --- Admin auth for GET /reports and GET /feedback ---------------------------
+// Admin:Repo set  → GitHub mode: the caller's Bearer must be a GitHub token whose user
+//                   has push access to that repo, verified live against GitHub (cached ~60s).
+// else Admin:Token → static shared-secret. else → open (submissions/beacons are public anyway).
+var http = new HttpClient();
+http.DefaultRequestHeaders.UserAgent.ParseAdd("plain-backend/2.0");   // GitHub requires a User-Agent
+var authCache = new Dictionary<string, (bool ok, DateTime exp)>();
+
+async Task<bool> Authorized(HttpContext ctx)
+{
+    if (!string.IsNullOrEmpty(adminRepo))
+    {
+        var header = ctx.Request.Headers.Authorization.ToString();
+        if (!header.StartsWith("Bearer ", StringComparison.Ordinal)) return false;
+        var token = header["Bearer ".Length..].Trim();
+        if (token.Length == 0) return false;
+        var key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)));
+        lock (authCache) { if (authCache.TryGetValue(key, out var c) && c.exp > DateTime.UtcNow) return c.ok; }
+        var ok = await GithubHasPush(token);
+        lock (authCache) { authCache[key] = (ok, DateTime.UtcNow.AddSeconds(60)); }
+        return ok;
+    }
+    if (!string.IsNullOrEmpty(adminToken))
+        return ctx.Request.Headers.Authorization.ToString() == $"Bearer {adminToken}";
+    return true;
+}
+
+// True if the token has push access to Admin:Repo, or (App-token-safe fallback) is the
+// repo owner's. Fails closed on any network/parse error.
+async Task<bool> GithubHasPush(string token)
+{
+    var repoJson = await GithubGet($"https://api.github.com/repos/{adminRepo}", token);
+    if (repoJson is not null)
+    {
+        using var doc = JsonDocument.Parse(repoJson);
+        if (doc.RootElement.TryGetProperty("permissions", out var perms)
+            && perms.TryGetProperty("push", out var push) && push.ValueKind == JsonValueKind.True)
+            return true;
+    }
+    var userJson = await GithubGet("https://api.github.com/user", token);
+    if (userJson is not null)
+    {
+        using var doc = JsonDocument.Parse(userJson);
+        if (doc.RootElement.TryGetProperty("login", out var login)
+            && string.Equals(login.GetString(), adminRepo.Split('/')[0], StringComparison.OrdinalIgnoreCase))
+            return true;
+    }
+    return false;
+}
+
+async Task<string?> GithubGet(string url, string token)
+{
+    try
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Authorization = new("Bearer", token);
+        req.Headers.Accept.ParseAdd("application/vnd.github+json");
+        req.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+        var res = await http.SendAsync(req);
+        return res.IsSuccessStatusCode ? await res.Content.ReadAsStringAsync() : null;
+    }
+    catch { return null; }
+}
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
@@ -63,11 +128,9 @@ app.MapPost("/events", async (HttpContext ctx) =>
 
 // GET /reports — aggregated counts per page + per CTA over the last `days` (default 30).
 // Bearer-gated when Admin:Token is set; open otherwise.
-app.MapGet("/reports", (HttpContext ctx, int? days) =>
+app.MapGet("/reports", async (HttpContext ctx, int? days) =>
 {
-    if (!string.IsNullOrEmpty(adminToken) &&
-        ctx.Request.Headers.Authorization.ToString() != $"Bearer {adminToken}")
-        return Results.Unauthorized();
+    if (!await Authorized(ctx)) return Results.Unauthorized();
 
     var window = days is > 0 and <= 365 ? days.Value : 30;
     var cutoff = DateTime.UtcNow.AddDays(-window).ToString("o");
@@ -145,11 +208,9 @@ app.MapPost("/feedback", async (HttpContext ctx) =>
 });
 
 // GET /feedback — recent messages for the owner. Bearer-gated when Admin:Token is set.
-app.MapGet("/feedback", (HttpContext ctx, int? limit) =>
+app.MapGet("/feedback", async (HttpContext ctx, int? limit) =>
 {
-    if (!string.IsNullOrEmpty(adminToken) &&
-        ctx.Request.Headers.Authorization.ToString() != $"Bearer {adminToken}")
-        return Results.Unauthorized();
+    if (!await Authorized(ctx)) return Results.Unauthorized();
 
     var take = limit is > 0 and <= 500 ? limit.Value : 100;
     using var db = new SqliteConnection(conn);

@@ -6,10 +6,12 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 
 const DB_PATH = process.env.DATABASE_PATH || 'plain-backend.db';
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''; // set to require Bearer auth on /reports
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''; // static shared-secret Bearer (fallback)
+const ADMIN_REPO = process.env.ADMIN_REPO || '';   // "owner/name": GitHub mode — caller needs push access
 const PORT = Number(process.env.PORT) || 5610;
 
 const db = new Database(DB_PATH);
@@ -46,9 +48,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   // GET /reports — aggregated counts per page + per CTA over ?days (default 30).
-  // Bearer-gated when ADMIN_TOKEN is set; open otherwise.
+  // Admin-gated (GitHub push access or static token; see authorized()).
   if (route === 'GET /reports') {
-    if (ADMIN_TOKEN && req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) return end(res, 401);
+    if (!(await authorized(req))) return end(res, 401);
     const days = Math.min(365, Math.max(1, Number(url.searchParams.get('days')) || 30));
     const cutoff = new Date(Date.now() - days * 86400000).toISOString();
     const rows = db.prepare(
@@ -88,9 +90,9 @@ const server = http.createServer(async (req, res) => {
     return end(res, 204);
   }
 
-  // GET /feedback — recent messages for the owner. Bearer-gated when ADMIN_TOKEN is set.
+  // GET /feedback — recent messages for the owner. Admin-gated (see authorized()).
   if (route === 'GET /feedback') {
-    if (ADMIN_TOKEN && req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) return end(res, 401);
+    if (!(await authorized(req))) return end(res, 401);
     const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
     const items = db.prepare('SELECT message, email, page, created_at AS createdAt FROM feedback ORDER BY id DESC LIMIT ?').all(limit);
     return json(res, 200, { items });
@@ -120,6 +122,50 @@ const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', 
 const end = (res, code) => { res.statusCode = code; res.end(); };
 const json = (res, code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(obj)); };
 const trunc = (s, max) => (typeof s === 'string' ? (s.length <= max ? s : s.slice(0, max)) : null);
+
+// --- admin auth (GET /reports + GET /feedback) ------------------------------
+// ADMIN_REPO set → GitHub mode: the caller's Bearer must be a GitHub token whose user has
+// push access to that repo (verified live against GitHub, cached ~60s). else ADMIN_TOKEN →
+// static shared-secret. else → open (submissions/beacons are public anyway).
+const authCache = new Map(); // sha256(token) -> { ok, exp }
+
+async function authorized(req) {
+  if (ADMIN_REPO) {
+    const header = req.headers.authorization || '';
+    if (!header.startsWith('Bearer ')) return false;
+    const token = header.slice(7).trim();
+    if (!token) return false;
+    const key = crypto.createHash('sha256').update(token).digest('hex');
+    const hit = authCache.get(key);
+    if (hit && hit.exp > Date.now()) return hit.ok;
+    const ok = await githubHasPush(token);
+    authCache.set(key, { ok, exp: Date.now() + 60000 });
+    return ok;
+  }
+  if (ADMIN_TOKEN) return req.headers.authorization === `Bearer ${ADMIN_TOKEN}`;
+  return true;
+}
+
+// True if the token has push access to ADMIN_REPO, or (App-token-safe fallback) is the repo
+// owner's. Fails closed on any network/parse error.
+async function githubHasPush(token) {
+  const repo = await githubGet(`https://api.github.com/repos/${ADMIN_REPO}`, token);
+  if (repo?.permissions?.push === true) return true;
+  const user = await githubGet('https://api.github.com/user', token);
+  return !!user && String(user.login || '').toLowerCase() === ADMIN_REPO.split('/')[0].toLowerCase();
+}
+
+async function githubGet(url, token) {
+  try {
+    const res = await fetch(url, { headers: {
+      Authorization: `Bearer ${token}`,
+      'User-Agent': 'plain-backend/2.0',
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    } });
+    return res.ok ? await res.json() : null;
+  } catch { return null; }
+}
 
 const THANKS_HTML = '<!doctype html><meta charset="utf-8"><title>Thanks</title><p>Thanks — your message was received.</p>';
 
