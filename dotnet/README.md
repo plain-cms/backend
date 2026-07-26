@@ -12,7 +12,7 @@ ASPNETCORE_URLS=http://127.0.0.1:5610 dotnet run
 
 On startup DbUp runs every `Scripts/*.sql` once (tracked in a `SchemaVersions` table), so the SQLite
 file is created and up to date automatically. Config is `appsettings.json` or env
-(`Database__Path`, `Admin__Token`).
+(`Database__Path`, `Admin__Repo`, `Admin__Token` — see [Admin auth](../README.md#admin-auth)).
 
 ## Deploy (self-contained + systemd)
 
@@ -27,6 +27,7 @@ dotnet publish -c Release -r linux-x64 --self-contained -o ./publish
 WorkingDirectory=/opt/plain-backend
 Environment=ASPNETCORE_URLS=http://127.0.0.1:5610
 Environment=Database__Path=/opt/plain-backend/plain-backend.db
+Environment=Admin__Repo=owner/name   # GitHub-login auth (recommended); or Admin__Token=<secret>
 ExecStart=/opt/plain-backend/plain-backend
 Restart=on-failure
 [Install]
