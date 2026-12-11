@@ -13,6 +13,9 @@ const DB_PATH = process.env.DATABASE_PATH || 'plain-backend.db';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || ''; // static shared-secret Bearer (fallback)
 const ADMIN_REPO = process.env.ADMIN_REPO || '';   // "owner/name": GitHub mode — caller needs push access
 const PORT = Number(process.env.PORT) || 5610;
+// Optional comma-separated hosts (e.g. "example.com"): when set, POST /feedback must carry a
+// matching Origin (subdomains included). Empty = any origin.
+const FEEDBACK_ORIGINS = (process.env.FEEDBACK_ORIGINS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
 
 const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
@@ -85,6 +88,12 @@ const server = http.createServer(async (req, res) => {
     try { f = JSON.parse(await readBody(req)); } catch { return end(res, 400); }
     const message = (f?.message || '').trim();
     if (!message) return end(res, 400);
+    const spam = feedbackSpamReason(f, message, req);
+    if (spam) {
+      // Answer exactly like a success so a bot can't tell it was filtered.
+      console.warn(`feedback dropped (${spam}) from ${clientIp(req)}`);
+      return end(res, 204);
+    }
     db.prepare('INSERT INTO feedback (message, email, page, created_at) VALUES (?, ?, ?, ?)').run(
       trunc(message, 5000), trunc(f.email, 320), trunc(f.page, 512), new Date().toISOString());
     return end(res, 204);
@@ -122,6 +131,37 @@ const readBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', 
 const end = (res, code) => { res.statusCode = code; res.end(); };
 const json = (res, code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(obj)); };
 const trunc = (s, max) => (typeof s === 'string' ? (s.length <= max ? s : s.slice(0, max)) : null);
+
+// --- feedback spam guard ----------------------------------------------------
+// The widget sends a hidden honeypot (`website`, always empty for people) and `elapsedMs`
+// (time since the panel opened). Scripts that POST straight to the API send neither.
+const FEEDBACK_MIN_MS = 3000;
+const feedbackHits = new Map(); // ip -> timestamps (ms) of accepted messages, last 24h
+
+function feedbackSpamReason(f, message, req) {
+  if (f.website) return 'honeypot';
+  if (typeof f.elapsedMs !== 'number' || f.elapsedMs < FEEDBACK_MIN_MS) return 'too fast or not from the widget';
+  if (FEEDBACK_ORIGINS.length && !originAllowed(req.headers.origin)) return `origin ${req.headers.origin || 'missing'}`;
+  if ((message.match(/(https?:\/\/|www\.)\S+/gi) || []).length >= 2) return 'links';
+  const dayAgo = new Date(Date.now() - 86400000).toISOString();
+  if (db.prepare('SELECT 1 FROM feedback WHERE message = ? AND created_at >= ? LIMIT 1').get(trunc(message, 5000), dayAgo)) return 'duplicate';
+  const ip = clientIp(req);
+  const now = Date.now();
+  const hits = (feedbackHits.get(ip) || []).filter((t) => now - t < 86400000);
+  if (hits.filter((t) => now - t < 600000).length >= 3 || hits.length >= 20) return 'rate limit';
+  hits.push(now);
+  feedbackHits.set(ip, hits);
+  if (feedbackHits.size > 10000) feedbackHits.delete(feedbackHits.keys().next().value);
+  return null;
+}
+
+function originAllowed(origin) {
+  let host;
+  try { host = new URL(origin).hostname.toLowerCase(); } catch { return false; }
+  return FEEDBACK_ORIGINS.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+const clientIp = (req) => String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
 
 // --- admin auth (GET /reports + GET /feedback) ------------------------------
 // ADMIN_REPO set → GitHub mode: the caller's Bearer must be a GitHub token whose user has
