@@ -44,7 +44,13 @@ sends `Accept: application/json`. Point the plugin's `endpoint` option straight 
 `"pluginOptions": { "contact-form": { "endpoint": "https://api.example.com/contact" } }`.
 
 **`POST /feedback`** — one message from the **feedback widget** (a popup where visitors send a short
-note). JSON `{ message, email?, page? }`; returns `204`. Public.
+note). JSON `{ message, email?, page?, website, elapsedMs }`; returns `204`. Public, with a spam guard:
+a message is silently dropped (still `204`, so bots can't tell) when the hidden honeypot `website` is
+filled, `elapsedMs` (time since the widget opened) is missing or under 3 s, it holds 2+ links, it repeats
+a message from the last 24 h, or the sender's IP already sent 3 in 10 minutes / 20 in a day. Set
+`FEEDBACK_ORIGINS` (Node) / `Feedback__Origins` (.NET) to a comma-separated list of your site's hosts
+(e.g. `example.com`) to also require a matching `Origin`. Dropped messages are logged with the reason.
+Needs the `feedback` plugin ≥ 1.3.0, which sends `website` and `elapsedMs`.
 
 **`GET /feedback`** — recent messages for the owner (newest first, `?limit=N`). Owner-gated the same
 way as `/reports` — see [Admin auth](#admin-auth).

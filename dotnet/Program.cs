@@ -12,6 +12,11 @@ var builder = WebApplication.CreateBuilder(args);
 var dbPath = builder.Configuration["Database:Path"] ?? "plain-backend.db";
 var conn = new SqliteConnectionStringBuilder { DataSource = dbPath }.ConnectionString;
 var adminToken = builder.Configuration["Admin:Token"] ?? "";
+// Optional comma-separated hosts (Feedback__Origins): POST /feedback must carry a matching Origin.
+var feedbackOrigins = (builder.Configuration["Feedback:Origins"] ?? "")
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+    .Select(h => h.ToLowerInvariant()).ToArray();
+var feedbackHits = new Dictionary<string, List<DateTime>>(); // ip -> accepted messages, last 24h
 var adminRepo = builder.Configuration["Admin:Repo"] ?? "";   // "owner/name": GitHub mode — caller needs push access
 
 // Beacons are cross-origin and carry no cookies/credentials — allow any origin.
@@ -197,6 +202,13 @@ app.MapPost("/feedback", async (HttpContext ctx) =>
 
     using var db = new SqliteConnection(conn);
     db.Open();
+    var spam = FeedbackSpamReason(f!, message, ctx, db);
+    if (spam is not null)
+    {
+        // Answer exactly like a success so a bot can't tell it was filtered.
+        app.Logger.LogWarning("Feedback dropped ({Reason}) from {Ip}", spam, ClientIp(ctx));
+        return Results.NoContent();
+    }
     var cmd = db.CreateCommand();
     cmd.CommandText = "INSERT INTO Feedback (Message, Email, Page, CreatedAt) VALUES ($m, $e, $p, $ts)";
     cmd.Parameters.AddWithValue("$m", Trunc(message, 5000));
@@ -225,12 +237,52 @@ app.MapGet("/feedback", async (HttpContext ctx, int? limit) =>
     return Results.Ok(new { items });
 });
 
+// --- Feedback spam guard -------------------------------------------------------
+// The widget sends a hidden honeypot (`website`, always empty for people) and `elapsedMs`
+// (time since the panel opened). Scripts that POST straight to the API send neither.
+
+string? FeedbackSpamReason(FeedbackDto f, string message, HttpContext ctx, SqliteConnection db)
+{
+    if (!string.IsNullOrEmpty(f.Website)) return "honeypot";
+    if (f.ElapsedMs is null || f.ElapsedMs < 3000) return "too fast or not from the widget";
+    if (feedbackOrigins.Length > 0)
+    {
+        var origin = ctx.Request.Headers.Origin.ToString();
+        var host = Uri.TryCreate(origin, UriKind.Absolute, out var u) ? u.Host.ToLowerInvariant() : null;
+        if (host is null || !feedbackOrigins.Any(h => host == h || host.EndsWith("." + h)))
+            return $"origin {(origin.Length > 0 ? origin : "missing")}";
+    }
+    if (System.Text.RegularExpressions.Regex.Matches(message, @"(https?://|www\.)\S+", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Count >= 2)
+        return "links";
+
+    var dup = db.CreateCommand();
+    dup.CommandText = "SELECT 1 FROM Feedback WHERE Message = $m AND CreatedAt >= $since LIMIT 1";
+    dup.Parameters.AddWithValue("$m", Trunc(message, 5000));
+    dup.Parameters.AddWithValue("$since", DateTime.UtcNow.AddDays(-1).ToString("o"));
+    if (dup.ExecuteScalar() is not null) return "duplicate";
+
+    var ip = ClientIp(ctx);
+    var now = DateTime.UtcNow;
+    lock (feedbackHits)
+    {
+        var hits = feedbackHits.TryGetValue(ip, out var h) ? h : feedbackHits[ip] = new List<DateTime>();
+        hits.RemoveAll(t => now - t > TimeSpan.FromDays(1));
+        if (hits.Count(t => now - t < TimeSpan.FromMinutes(10)) >= 3 || hits.Count >= 20) return "rate limit";
+        hits.Add(now);
+        if (feedbackHits.Count > 10000) feedbackHits.Remove(feedbackHits.Keys.First());
+    }
+    return null;
+}
+
 app.Run();
 
 static string Trunc(string? s, int max) => string.IsNullOrEmpty(s) ? "" : s.Length <= max ? s : s[..max];
+static string ClientIp(HttpContext ctx) =>
+    ctx.Request.Headers["X-Forwarded-For"].ToString().Split(',')[0].Trim() is { Length: > 0 } fwd
+        ? fwd : ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 static int ToInt(object v) => v is DBNull ? 0 : Convert.ToInt32(v);
 
 record EventDto(string? Type, string? Page, string? Cta, string? Ref);
-record FeedbackDto(string? Message, string? Email, string? Page);
+record FeedbackDto(string? Message, string? Email, string? Page, string? Website, long? ElapsedMs);
 record CtaCount(string Cta, int Clicks);
 class PageAgg { public int Views; public int Clicks; public List<CtaCount> Ctas { get; } = new(); }
